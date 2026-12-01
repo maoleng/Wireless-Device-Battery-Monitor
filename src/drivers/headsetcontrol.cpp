@@ -3,6 +3,8 @@
 // on PATH, it is run with `-o json` and any headset not already handled here is added.
 #include "drivers.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <map>
 #include <memory>
@@ -199,7 +201,7 @@ std::vector<HscDevice> Parse(const std::string& text) {
 // a short HID timeout so a sleeping headset cannot stall it.
 SRWLOCK g_lock = SRWLOCK_INIT;
 std::vector<HscDevice> g_devices;
-ULONGLONG g_updated = 0;
+std::atomic<ULONGLONG> g_updated{0};
 LONG g_running = 0;
 
 std::wstring Command() {
@@ -211,17 +213,30 @@ std::wstring Command() {
     return cmd;
 }
 
-void Refresh() {
+// Only the native driver should query a Nova 5. Filtering
+// returned JSON would be too late: HeadsetControl has already written to HID.
+using Targets = std::set<std::pair<USHORT, USHORT>>;
+
+void Refresh(const Targets& targets) {
     std::wstring cmd = Command();
-    std::vector<HscDevice> found = cmd.empty() ? std::vector<HscDevice>{} : Parse(Run(cmd, 30000));
+    std::vector<HscDevice> found;
+    const ULONGLONG deadline = GetTickCount64() + 30000;
+    for (const auto& [vid, pid] : targets) {
+        const auto now = GetTickCount64();
+        if (now >= deadline) break;
+        const int timeout = static_cast<int>(std::min<ULONGLONG>(5000, deadline - now));
+        auto devices = Parse(Run(cmd + L" --device " + Hex4(vid) + L":" + Hex4(pid), timeout));
+        for (auto& device : devices) found.push_back(std::move(device));
+    }
     AcquireSRWLockExclusive(&g_lock);
     g_devices = found;
     g_updated = GetTickCount64();
     ReleaseSRWLockExclusive(&g_lock);
 }
 
-DWORD WINAPI RefreshThread(LPVOID) {
-    Refresh();
+DWORD WINAPI RefreshThread(LPVOID context) {
+    std::unique_ptr<Targets> targets(static_cast<Targets*>(context));
+    Refresh(*targets);
     InterlockedExchange(&g_running, 0);
     return 0;
 }
@@ -230,17 +245,27 @@ DWORD WINAPI RefreshThread(LPVOID) {
 
 void PollHeadsetControl(PollContext& ctx) {
     if (Command().empty()) return;
+    Targets otherDevices;
+    for (const auto& c : ctx.colls) {
+        if (c.vid && c.pid && !IsSteelSeriesNova5(c.vid, c.pid) && !ctx.IsClaimed(c.vid, c.pid))
+            otherDevices.emplace(c.vid, c.pid);
+    }
     ULONGLONG now = GetTickCount64();
     if (g_updated == 0) {
-        Refresh();  // first poll: wait for it, so the first display (and --list) is complete
+        Refresh(otherDevices);
     } else if (now - g_updated > 50000 && InterlockedCompareExchange(&g_running, 1, 0) == 0) {
-        HANDLE t = CreateThread(nullptr, 0, RefreshThread, nullptr, 0, nullptr);
+        auto* targets = new Targets(std::move(otherDevices));
+        HANDLE t = CreateThread(nullptr, 0, RefreshThread, targets, 0, nullptr);
         if (t) CloseHandle(t);
-        else InterlockedExchange(&g_running, 0);
+        else {
+            delete targets;
+            InterlockedExchange(&g_running, 0);
+        }
     }
     AcquireSRWLockShared(&g_lock);
     std::vector<HscDevice> devices = g_devices;
     ReleaseSRWLockShared(&g_lock);
     for (const HscDevice& h : devices)
-        if (!ctx.IsClaimed(h.vid, h.pid)) ctx.Add(h.status, h.vid, h.pid);
+        if (!IsSteelSeriesNova5(h.vid, h.pid) && !ctx.IsClaimed(h.vid, h.pid))
+            ctx.Add(h.status, h.vid, h.pid);
 }

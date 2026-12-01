@@ -9,6 +9,11 @@
 #include "../devices.h"
 #include "../hid.h"
 
+constexpr bool IsSteelSeriesNova5(USHORT vid, USHORT pid)
+{
+    return vid == 0x1038 && (pid == 0x2232 || pid == 0x2253);
+}
+
 struct PollContext
 {
     std::vector<HidColl> colls;
